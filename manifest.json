@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.reddit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "defaultLocale": "zh-Hans",
   "name": { "key": "plugin.name", "fallback": "Reddit" },
   "description": { "key": "plugin.description", "fallback": "Read Reddit feeds, subreddits, comments, search, profiles, and inbox in Flare" },
