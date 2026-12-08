@@ -1,0 +1,4 @@
+node_modules/
+.plugin-build-*/
+plugin.fpp
+.DS_Store

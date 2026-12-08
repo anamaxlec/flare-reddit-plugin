@@ -1,0 +1,246 @@
+{
+  "$schema": "./node_modules/flare-plugin-sdk/skill/flare-plugin/manifest.schema.json",
+  "schemaVersion": 1,
+  "apiVersion": 2,
+  "id": "dev.maxlec.reddit",
+  "version": "0.1.0",
+  "defaultLocale": "zh-Hans",
+  "name": { "key": "plugin.name", "fallback": "Reddit" },
+  "description": { "key": "plugin.description", "fallback": "Read Reddit feeds, subreddits, comments, search, profiles, and inbox in Flare" },
+  "permissions": {
+    "mediaNetwork": true,
+    "httpOrigins": [
+      "https://cf.gql-fed.reddit.com",
+      "https://old.reddit.com"
+    ]
+  },
+  "platform": {
+    "id": "reddit",
+    "name": { "key": "platform.name", "fallback": "Reddit" },
+    "description": { "key": "platform.description", "fallback": "Reddit read-only client powered by web session and Federated GraphQL" },
+    "recommendedOrigins": [
+      {
+        "origin": "https://www.reddit.com",
+        "name": "Reddit",
+        "description": { "key": "origin.reddit.description", "fallback": "Official Reddit website" }
+      }
+    ],
+    "allowCustomOrigin": false,
+    "loginMethods": [
+      {
+        "id": "browser",
+        "interaction": "WebCookie",
+        "title": { "key": "login.browser.title", "fallback": "Sign in with browser" },
+        "description": { "key": "login.browser.description", "fallback": "Sign in to your Reddit account in the built-in browser" },
+        "cookie": {
+          "startUrl": "$accountOrigin/login",
+          "probes": [
+            {
+              "url": "$accountOrigin/",
+              "cookies": [
+                { "name": "reddit_session", "required": true },
+                { "name": "token_v2", "required": false },
+                { "name": "loid", "required": false },
+                { "name": "csrf_token", "required": false },
+                { "name": "session_tracker", "required": false },
+                { "name": "edgebucket", "required": false }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "capabilities": {
+      "flare.datasource.account-capabilities/v1": {
+        "operations": {
+          "negotiate": {}
+        }
+      },
+      "flare.datasource.session-challenge/v1": {
+        "operations": {
+          "complete": {}
+        },
+        "challengeProbes": [
+          {
+            "url": "$accountOrigin/",
+            "cookies": [
+              { "name": "reddit_session", "required": true },
+              { "name": "token_v2", "required": false },
+              { "name": "loid", "required": false },
+              { "name": "csrf_token", "required": false },
+              { "name": "session_tracker", "required": false },
+              { "name": "edgebucket", "required": false }
+            ]
+          }
+        ]
+      },
+      "flare.datasource.timeline/v1": {
+        "operations": {
+          "page": {
+            "directions": ["refresh", "older"]
+          }
+        }
+      },
+      "flare.datasource.tab-catalog/v1": {
+        "operations": {
+          "page": {
+            "directions": ["refresh"]
+          }
+        }
+      },
+      "flare.datasource.timeline-page/v1": {
+        "operations": {
+          "load": {
+            "directions": ["refresh", "older"]
+          }
+        }
+      },
+      "flare.datasource.post/v1": {
+        "operations": {
+          "detail": {},
+          "context": {
+            "directions": ["refresh", "older"]
+          },
+          "contextTabs": {},
+          "contextPage": {
+            "directions": ["refresh", "older"]
+          }
+        }
+      },
+      "flare.datasource.search/v1": {
+        "operations": {
+          "posts": {
+            "directions": ["refresh", "older"]
+          },
+          "profiles": {
+            "directions": ["refresh", "older"]
+          },
+          "discoverPosts": {
+            "directions": ["refresh", "older"]
+          },
+          "discoverHashtags": {
+            "directions": ["refresh"]
+          }
+        }
+      },
+      "flare.datasource.profile/v1": {
+        "operations": {
+          "byId": {},
+          "byHandle": {},
+          "timeline": {
+            "directions": ["refresh", "older"]
+          }
+        }
+      },
+      "flare.datasource.notification/v1": {
+        "operations": {
+          "page": {
+            "directions": ["refresh", "older"]
+          },
+          "badge": {}
+        },
+        "notificationFilters": ["all", "comment", "mention"]
+      }
+    },
+    "timelines": [
+      {
+        "id": "home",
+        "title": { "key": "timeline.home.title", "fallback": "Home" },
+        "icon": "Home",
+        "display": "List",
+        "defaultForNewAccount": true
+      },
+      {
+        "id": "home-for-you",
+        "title": { "key": "timeline.homeForYou.title", "fallback": "For You" },
+        "icon": "Featured",
+        "display": "List"
+      },
+      {
+        "id": "popular",
+        "title": { "key": "timeline.popular.title", "fallback": "Popular" },
+        "icon": "World",
+        "display": "List"
+      },
+      {
+        "id": "all",
+        "title": { "key": "timeline.all.title", "fallback": "All" },
+        "icon": "Local",
+        "display": "List"
+      },
+      {
+        "id": "saved",
+        "title": { "key": "timeline.saved.title", "fallback": "Saved" },
+        "icon": "Bookmark",
+        "display": "List"
+      },
+      {
+        "id": "upvoted",
+        "title": { "key": "timeline.upvoted.title", "fallback": "Upvoted" },
+        "icon": "Heart",
+        "display": "List"
+      }
+    ],
+    "profileTabs": [
+      {
+        "id": "posts",
+        "title": { "key": "profileTab.posts", "fallback": "Posts" },
+        "icon": "List",
+        "display": "List"
+      },
+      {
+        "id": "comments",
+        "title": { "key": "profileTab.comments", "fallback": "Comments" },
+        "icon": "Reply",
+        "display": "List"
+      }
+    ],
+    "deepLinks": [
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "r" },
+          { "type": "capture", "name": "subreddit" },
+          { "type": "literal", "value": "comments" },
+          { "type": "capture", "name": "id" }
+        ],
+        "target": { "type": "Post", "value": "{id}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "r" },
+          { "type": "capture", "name": "subreddit" },
+          { "type": "literal", "value": "comments" },
+          { "type": "capture", "name": "id" },
+          { "type": "capture", "name": "slug" }
+        ],
+        "target": { "type": "Post", "value": "{id}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "comments" },
+          { "type": "capture", "name": "id" }
+        ],
+        "target": { "type": "Post", "value": "{id}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "user" },
+          { "type": "capture", "name": "handle" }
+        ],
+        "target": { "type": "Profile", "value": "{handle}" }
+      },
+      {
+        "origin": "$accountOrigin",
+        "path": [
+          { "type": "literal", "value": "u" },
+          { "type": "capture", "name": "handle" }
+        ],
+        "target": { "type": "Profile", "value": "{handle}" }
+      }
+    ]
+  }
+}
