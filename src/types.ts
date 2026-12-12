@@ -44,10 +44,7 @@ export interface CommentTreeNode {
 
 export interface PostSummaryInfo {
   id: string;
-  fullname: string;
-  title: string;
   permalink: string;
-  subreddit: string;
 }
 
 export interface SubredditSummary {

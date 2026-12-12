@@ -57,6 +57,7 @@ function createHostHarness(options = {}) {
         return true;
       },
     },
+    storage: { open: () => ({ read: async () => ({ values: options.settings ?? {} }) }) },
     http: {
       async request(req) {
         requests.push(req);
@@ -648,12 +649,18 @@ test("tabCatalog, post contextTabs/contextPage, comment replyPreview drill-down,
   // 1. Tab Catalog
   const catalog = await harness.plugin.capabilities.tabCatalog.page(refresh, ctx);
   assert.equal(catalog.items.length, 2);
+  const first = await harness.plugin.capabilities.tabCatalog.page({ ...refresh, limit: 1 }, ctx);
+  assert.equal(first.endReached, false);
+  const second = await harness.plugin.capabilities.tabCatalog.page({ ...refresh, limit: 1, direction: "older", cursor: first.olderCursor }, ctx);
+  assert.equal(second.items[0].id, "multireddits");
+  assert.equal(second.endReached, true);
   assert.equal(catalog.items[0].id, "subscribed");
   assert.equal(catalog.items[0].timelines.items[0].title.value, "r/rust");
   assert.equal(catalog.items[0].timelines.items[0].iconUrl, "https://styles.redditmedia.com/rust.png");
   assert.equal(catalog.items[1].id, "multireddits");
 
   // 2. Post detail + contextTabs + contextPage + comment_replies drill-down
+  const mark = harness.requests.length;
   const detail = await harness.plugin.capabilities.post.detail({ key: { id: "abc123", host: HOST } }, ctx);
   assert.equal(detail.post.key.id, "abc123");
 
@@ -671,6 +678,9 @@ test("tabCatalog, post contextTabs/contextPage, comment replyPreview drill-down,
   const replyPreview = commentsPage.items[0].presentation.replyPreview;
   assert.equal(replyPreview.items[0].key.id, "t1_c2");
   assert.equal(replyPreview.totalCount, 4);
+  assert.equal(commentsPage.items[0].post.repliesCount, undefined);
+  assert.equal(replyPreview.items[0].repliesCount, 0);
+  assert.equal(replyPreview.items[0].authorSubtitle, "");
   assert.equal(replyPreview.target.type, "timelinePage");
   assert.equal(replyPreview.target.pageId, "comment_replies");
 
@@ -684,6 +694,10 @@ test("tabCatalog, post contextTabs/contextPage, comment replyPreview drill-down,
   assert.equal(drillDown.items.length, 1);
   assert.equal(drillDown.items[0].post.key.id, "t1_c2");
 
+  assert.equal(detail.post.sourceChannel, undefined);
+  assert.equal(commentsPage.items[0].post.sourceChannel, undefined);
+  assert.equal(drillDown.items[0].post.sourceChannel, undefined);
+  assert.deepEqual(harness.requests.slice(mark).map(r => r.body.value.operationName), ["PostsByIds", "PostComments", "PostComments"]);
   // 3. Search posts with r/ prefix adds direct subreddit feed card
   const searchRes = await harness.plugin.capabilities.search.posts({ query: "r/programming", page: refresh }, ctx);
   assert.equal(searchRes.items[0].type, "feed");
@@ -691,14 +705,19 @@ test("tabCatalog, post contextTabs/contextPage, comment replyPreview drill-down,
   assert.equal(searchRes.items[0].feed.target.parameters.subreddit, "programming");
   assert.equal(searchRes.items[1].type, "post");
 
+  const byLink = await harness.plugin.capabilities.search.posts({
+    query: "https://www.reddit.com" + commentC2.permalink, page: refresh,
+  }, ctx);
+  assert.equal(byLink.items[0].post.target.key.id, "t1_c2");
+  assert.equal(byLink.items[0].post.key.id, "preview:t1_c2");
+
   // 4. Profile byHandle
   const prof = await harness.plugin.capabilities.profile.byHandle({ handle: "u/Bob", host: HOST }, ctx);
   assert.equal(prof.key.id, "bob");
   assert.equal(prof.handle, "Bob");
 
-  // 5. Notifications page & badge
-  const badge = await harness.plugin.capabilities.notification.badge({}, ctx);
-  assert.equal(badge.value, 1);
+  // 5. Notifications without a persistent unread badge
+  assert.equal(harness.plugin.capabilities.notification.badge, undefined);
   const notifs = await harness.plugin.capabilities.notification.page({ filterId: "comment", page: refresh }, ctx);
   assert.equal(notifs.items.length, 1);
   assert.equal(notifs.items[0].presentation.message.kind, "Reply");
@@ -709,6 +728,7 @@ test("sessionChallenge recovers from Reddit anti-bot challenge and unknown timel
   const sessionCookie = makeSessionCookie("t2_alice");
   const expiredToken = makeFreshToken("t2_alice", -100);
   const freshToken = makeFreshToken("t2_alice", 7200);
+  let conflict = false;
   let blocked = true;
 
   const harness = createHostHarness({
@@ -739,6 +759,7 @@ test("sessionChallenge recovers from Reddit anti-bot challenge and unknown timel
         };
       }
       if (req.url === "https://cf.gql-fed.reddit.com/" && req.body.value.operationName === "GetAccount") {
+        if (conflict) harness.setCredential({ ...harness.getCredential(), userAgent: "other update" });
         return {
           status: 200,
           headers: {},
@@ -761,6 +782,13 @@ test("sessionChallenge recovers from Reddit anti-bot challenge and unknown timel
   );
 
   blocked = false;
+  conflict = true;
+  const pending = await harness.plugin.capabilities.sessionChallenge.complete({
+    challengeUrl: ORIGIN + "/", cookies: { cookies: [{ sourceUrl: ORIGIN + "/", name: "reddit_session", value: sessionCookie }] },
+  }, ctx);
+  assert.equal(pending.type, "pending");
+  assert.equal(harness.getCredential().userAgent, "other update");
+  conflict = false;
   const completed = await harness.plugin.capabilities.sessionChallenge.complete(
     {
       challengeUrl: `${ORIGIN}/`,
@@ -782,4 +810,69 @@ test("sessionChallenge recovers from Reddit anti-bot challenge and unknown timel
     ),
     { code: "Unsupported" },
   );
+});
+
+test("community preferences preserve direct visits, filter mixed feeds and page past 200 subscriptions", async () => {
+  const settings = { communitySort: "top", topTime: "week", blockedCommunities: "r/Programming", showPostFlair: false };
+  const token = makeFreshToken("t2_alice");
+  const harness = createHostHarness({
+    settings,
+    initialCredential: {
+      userId: "t2_alice", username: "Alice", userAgent: "Mozilla/5.0 Test/1.0",
+      cookies: { reddit_session: makeSessionCookie(), token_v2: token },
+      tokenV2: token, tokenIssuedAt: Date.now(),
+    },
+    async onHttp(req) {
+      const { operationName, variables } = req.body.value;
+      const ok = data => ({ status: 200, headers: {}, body: JSON.stringify({ data }) });
+      switch (operationName) {
+        case "SubredditFeedSdui":
+          assert.equal(variables.sort, "TOP");
+          assert.equal(variables.time, "WEEK");
+          return ok({ feed: { elements: { edges: [{ node: { groupId: "t3_abc123" } }] } } });
+        case "HomeFeedSdui":
+          return ok({ feed: { elements: { edges: [{ node: { groupId: "t3_abc123" } }] } } });
+        case "PostsByIds":
+          return ok({ postsInfoByIds: [sampleRawPost()] });
+        case "UserSubreddits":
+          return ok({ identity: { subscribedSubredditInfos: {
+            edges: Array.from({ length: 205 }, (_, i) => ({
+              node: { __typename: "Subreddit", id: "t5_" + i, name: "sub" + i },
+            })),
+            pageInfo: { hasNextPage: false },
+          } } });
+        case "MyAuthoredMultireddits":
+          return ok({ identity: {} });
+        default:
+          throw new Error("Unexpected " + operationName);
+      }
+    },
+  });
+  const ctx = accountContext();
+  const page = { direction: "refresh", limit: 100, parameters: {} };
+  const { timeline, timelinePage, tabCatalog } = harness.plugin.capabilities;
+  const home = () => timeline.page({ timelineId: "home", page, parameters: {} }, ctx);
+  const direct = () => timelinePage.load({ pageId: "subreddit", page: { ...page, parameters: { subreddit: "programming" } } }, ctx);
+  assert.equal((await home()).items.length, 0);
+  const item = (await direct()).items[0];
+  assert.equal(item.post.key.id, "sub:abc123");
+  assert.equal(item.post.target.key.id, "abc123");
+  assert.equal(item.post.authorSubtitle, "");
+  assert.equal(item.post.sourceChannel, undefined);
+  settings.blockedCommunities = "";
+  assert.equal((await home()).items[0].post.authorSubtitle, "r/programming");
+  settings.blockedUsers = "u/ALICE";
+  assert.equal((await direct()).items.length, 0);
+
+  const names = [];
+  let cursor;
+  for (const size of [100, 100, 5]) {
+    const result = await tabCatalog.page(cursor ? { ...page, direction: "older", cursor } : page, ctx);
+    const tabs = result.items[0].timelines.items;
+    assert.equal(tabs.length, size);
+    names.push(...tabs.map(tab => tab.id));
+    cursor = result.olderCursor;
+  }
+  assert.equal(new Set(names).size, 205);
+  assert.equal(cursor, undefined);
 });

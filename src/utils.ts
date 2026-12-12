@@ -200,9 +200,10 @@ export function normalizeIsoTime(value: unknown, fallbackIso?: string): string {
     }
   } else if (typeof value === "number" && Number.isFinite(value)) {
     const ms = value > 1e12 ? value : value * 1000;
-    return new Date(ms).toISOString();
+    const date = new Date(ms);
+    if (ms > 0 && Number.isFinite(date.getTime())) return date.toISOString();
   }
-  return fallbackIso ?? new Date(0).toISOString();
+  return fallbackIso ?? "-100001-12-31T23:59:59.999999999Z";
 }
 
 export function sanitizeHttpsUrl(

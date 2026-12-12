@@ -1,5 +1,39 @@
 "use strict";
 (() => {
+  // src/options.ts
+  function names(input, prefix) {
+    if (typeof input !== "string") return [];
+    return input.split(/[\r\n,，]+/).map((value) => {
+      const lower = value.trim().toLowerCase();
+      return prefix ? lower.replace(prefix, "") : lower;
+    }).filter(Boolean);
+  }
+  function choice(value, choices) {
+    return typeof value === "string" && choices.includes(value) ? value : choices[0];
+  }
+  async function readOptions() {
+    const values = typeof flare.storage?.open === "function" ? (await flare.storage.open("options").read()).values : {};
+    return {
+      showPostFlair: values.showPostFlair !== false,
+      showUserFlair: values.showUserFlair !== false,
+      showPreviews: values.showPreviews !== false,
+      hidePinned: values.hidePinned === true,
+      hideNsfw: values.hideNsfw === true,
+      blockedUsers: names(values.blockedUsers, /^\/?(?:u|user)\//),
+      blockedCommunities: names(values.blockedCommunities, /^\/?r\//),
+      blockedKeywords: names(values.blockedKeywords),
+      communitySort: choice(values.communitySort, ["hot", "new", "top", "rising"]),
+      topTime: choice(values.topTime, ["all", "day", "week", "month", "year"]),
+      commentSort: choice(values.commentSort, ["best", "top", "new", "controversial", "qa", "old"])
+    };
+  }
+  function isBlocked(post, options) {
+    if (post.author && options.blockedUsers.includes(post.author.handle.toLowerCase().replace(/^u\//, ""))) return true;
+    if (!options.blockedKeywords.length) return false;
+    const body = post.content.value.replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").toLowerCase();
+    return options.blockedKeywords.some((word) => body.includes(word));
+  }
+
   // src/utils.ts
   var BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   var BASE64_LOOKUP = new Int16Array(128).fill(-1);
@@ -176,9 +210,10 @@
       }
     } else if (typeof value === "number" && Number.isFinite(value)) {
       const ms = value > 1e12 ? value : value * 1e3;
-      return new Date(ms).toISOString();
+      const date = new Date(ms);
+      if (ms > 0 && Number.isFinite(date.getTime())) return date.toISOString();
     }
-    return fallbackIso ?? (/* @__PURE__ */ new Date(0)).toISOString();
+    return fallbackIso ?? "-100001-12-31T23:59:59.999999999Z";
   }
   function sanitizeHttpsUrl(raw, origin = "https://www.reddit.com") {
     if (typeof raw !== "string") return void 0;
@@ -273,7 +308,7 @@
     "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
     "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverHashtags"],
     "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
-    "flare.datasource.notification/v1": ["page", "badge"]
+    "flare.datasource.notification/v1": ["page"]
   };
   function resolveUserAgent(candidate) {
     const trimmed = typeof candidate === "string" ? candidate.trim() : "";
@@ -1470,9 +1505,9 @@
     }
     if (postFlairText) parts.push(postFlairText);
     if (badges?.length) parts.push(...badges);
-    return parts.length ? parts.join(" \xB7 ") : void 0;
+    return parts.join(" \xB7 ");
   }
-  function mapPostToTimelinePost(rawPost, origin, depth = 0) {
+  function mapPostToTimelinePost(rawPost, origin, options, scoped = false, depth = 0) {
     const host = hostFromOrigin(origin);
     const fullname = asString(rawPost.id) ?? "t3_unknown";
     const shortId = stripPrefix(fullname, "t3_");
@@ -1507,7 +1542,7 @@
     const badges = [];
     if (rawPost.isStickied === true) badges.push("Pinned");
     if (rawPost.isLocked === true) badges.push("Locked");
-    const authorSubtitle = buildPostSubtitle(subreddit, postFlairText, badges);
+    const authorSubtitle = buildPostSubtitle(scoped ? "" : subreddit, options.showPostFlair ? postFlairText : void 0, badges);
     const isNsfw = rawPost.isNsfw === true;
     const isSpoiler = rawPost.isSpoiler === true;
     const spoilerLabels = [];
@@ -1518,7 +1553,8 @@
     const repliesCount = nonNegativeInt(rawPost.commentCount);
     const poll = isDeleted ? void 0 : extractPoll(rawPost, shortId);
     const post = {
-      key: { id: shortId, host },
+      key: { id: scoped ? "sub:" + shortId : shortId, host },
+      ...scoped ? { target: { type: "post", key: { id: shortId, host } } } : {},
       ...author ? { author } : {},
       createdAt: normalizeIsoTime(rawPost.createdAt),
       content: { format: "html", value: contentValue },
@@ -1533,21 +1569,17 @@
       actions: [
         { action: "Reply", enabled: false, count: repliesCount }
       ],
-      ...subreddit ? {
-        sourceChannel: {
-          id: subreddit,
-          name: subreddit.startsWith("u_") ? `u/${subreddit.slice(2)}` : `r/${subreddit}`
-        }
-      } : {},
-      ...authorSubtitle ? { authorSubtitle } : {}
+      // An omitted subtitle makes Flare repeat the federated handle.
+      authorSubtitle
     };
     let presentation;
     if (depth < 1) {
       const crossRoot = asRecord(rawPost.crosspostRoot);
       const crossPost = asRecord(crossRoot?.post);
       if (crossPost && asString(crossPost.id) !== fullname) {
-        const quoted = mapPostToTimelinePost(crossPost, origin, depth + 1);
-        presentation = { quotes: [quoted.post] };
+        const quoted = mapPostToTimelinePost(crossPost, origin, options, false, depth + 1);
+        const source = asString(asRecord(crossPost.subreddit)?.name)?.toLowerCase();
+        if (!isBlocked(quoted.post, options) && !(source && options.blockedCommunities.includes(source)) && !(options.hideNsfw && crossPost.isNsfw === true)) presentation = { quotes: [quoted.post] };
       }
     }
     return presentation ? { post, presentation } : { post };
@@ -1636,10 +1668,10 @@
     if (raw.distinguishedAs === "MODERATOR") badges.push("MOD");
     if (raw.isStickied === true) badges.push("Pinned");
     const flair = deleted ? void 0 : formatAuthorFlairText(raw.authorFlair);
-    if (flair) badges.push(flair);
+    if (flair && options.showUserFlair !== false) badges.push(flair);
     const permalink = sanitizeHttpsUrl(raw.permalink, origin) ?? postInfo.permalink;
     const score = raw.isScoreHidden === true ? 0 : nonNegativeInt(raw.score);
-    const repliesCount = nonNegativeInt(options.totalRepliesCount ?? 0);
+    const repliesCount = options.directRepliesCount;
     return {
       key: { id: fullname, host },
       ...author ? { author } : {},
@@ -1650,33 +1682,38 @@
       favouritesCount: score,
       repliesCount,
       actions: [{ action: "Reply", enabled: false, count: repliesCount }],
-      ...badges.length ? { authorSubtitle: badges.join(" \xB7 ") } : {},
-      ...postInfo.subreddit ? {
-        sourceChannel: {
-          id: postInfo.subreddit,
-          name: postInfo.subreddit.startsWith("u_") ? `u/${postInfo.subreddit.slice(2)}` : `r/${postInfo.subreddit}`
-        }
-      } : {}
+      authorSubtitle: badges.join(" \xB7 ")
     };
   }
-  function mapCommentTreeToTimelineItems(nodes, origin, postInfo, sortId, parentReplyToId) {
-    return nodes.map((node) => {
+  function mapCommentTreeToTimelineItems(nodes, origin, postInfo, sortId, parentReplyToId, options) {
+    return nodes.flatMap((node) => {
       const totalReplies = countDescendantReplies(node);
       const post = mapCommentToPostV1(node.raw, origin, postInfo, {
+        showUserFlair: options.showUserFlair,
         deleted: node.deleted,
         fullname: node.fullname,
         replyToId: parentReplyToId,
-        totalRepliesCount: totalReplies
+        directRepliesCount: node.loadMore ? void 0 : node.replies.length
       });
+      if (isBlocked(post, options)) {
+        if (!totalReplies) return [];
+        post.author = void 0;
+        post.authorSubtitle = void 0;
+        post.content = { format: "plain", value: "[blocked]" };
+      }
       if (node.replies.length || node.loadMore) {
-        const previewItems = node.replies.slice(0, 6).map(
-          (child) => mapCommentToPostV1(child.raw, origin, postInfo, {
+        const previewItems = [];
+        for (const child of node.replies) {
+          if (!options.showPreviews || previewItems.length === 2) break;
+          const preview = mapCommentToPostV1(child.raw, origin, postInfo, {
+            showUserFlair: options.showUserFlair,
             deleted: child.deleted,
             fullname: child.fullname,
             replyToId: node.fullname,
-            totalRepliesCount: countDescendantReplies(child)
-          })
-        );
+            directRepliesCount: child.loadMore ? void 0 : child.replies.length
+          });
+          if (!isBlocked(preview, options)) previewItems.push(preview);
+        }
         const hasDeepOrMore = !!node.loadMore || node.replies.length > previewItems.length || node.replies.some((child) => child.replies.length > 0 || !!child.loadMore);
         const replyPreview = {
           items: previewItems,
@@ -1694,16 +1731,12 @@
             }
           } : {}
         };
-        return {
-          type: "post",
-          post,
-          presentation: { replyPreview }
-        };
+        return [{ type: "post", post, presentation: { replyPreview } }];
       }
-      return { type: "post", post };
+      return [{ type: "post", post }];
     });
   }
-  function mapStandaloneCommentToItem(raw, origin, postTitle = "") {
+  function mapStandaloneCommentToItem(raw, origin, postTitle, options) {
     const permalink = asString(raw.permalink) ?? "";
     const parts = parsePermalinkParts(permalink);
     const postId = parts.postId ?? "";
@@ -1713,14 +1746,14 @@
     ) ?? `${origin}/`;
     const postInfo = {
       id: postId,
-      fullname: postId ? `t3_${postId}` : "",
-      title: postTitle,
-      permalink: postPermalink,
-      subreddit: parts.subreddit ?? ""
+      permalink: postPermalink
     };
     const post = mapCommentToPostV1(raw, origin, postInfo, {
+      showUserFlair: options.showUserFlair,
       replyToId: postId || void 0
     });
+    post.target = { type: "post", key: post.key };
+    post.key = { ...post.key, id: "preview:" + post.key.id };
     if (postTitle) {
       const header = `<p><em>${escapeHtml(postTitle)}</em></p>`;
       post.content = {
@@ -1735,10 +1768,10 @@
     if (count >= 1e3) return `${(count / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
     return String(count);
   }
-  function mapSubredditToFeedItem(sub, origin) {
+  function mapSubredditToFeedItem(sub, origin, chinese) {
     const descParts = [];
     if (sub.subscribers && sub.subscribers > 0) {
-      descParts.push(`${formatCount(sub.subscribers)} members`);
+      descParts.push(`${formatCount(sub.subscribers)}${chinese ? " \u4F4D\u6210\u5458" : " members"}`);
     }
     if (sub.description) {
       descParts.push(sub.description);
@@ -1747,9 +1780,9 @@
       type: "feed",
       feed: {
         url: sanitizeHttpsUrl(sub.url, origin) ?? `${origin}/r/${encodeURIComponent(sub.name)}/`,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        createdAt: (/* @__PURE__ */ new Date(0)).toISOString(),
         source: {
-          name: `r/${sub.name}`,
+          name: chinese ? "Reddit \u793E\u533A" : "Reddit community",
           ...sub.iconUrl ? { iconUrl: sub.iconUrl } : {}
         },
         title: `r/${sub.name}`,
@@ -1759,8 +1792,7 @@
           pageId: "subreddit",
           title: { value: `r/${sub.name}` },
           parameters: {
-            subreddit: sub.name,
-            sort: "hot"
+            subreddit: sub.name
           }
         }
       }
@@ -1781,9 +1813,9 @@
       ...node.subscribersCount !== void 0 ? { subscribers: nonNegativeInt(node.subscribersCount) } : {}
     };
   }
-  function mapNotificationItem(notification, origin) {
+  function mapNotificationItem(notification, origin, options) {
     const host = hostFromOrigin(origin);
-    const item = mapStandaloneCommentToItem(notification.commentRaw, origin, notification.postTitle);
+    const item = mapStandaloneCommentToItem(notification.commentRaw, origin, notification.postTitle, options);
     if (item.type !== "post") return item;
     const createdAt = normalizeIsoTime(notification.sentAt, item.post.createdAt);
     const message = {
@@ -1791,7 +1823,7 @@
       createdAt,
       kind: notification.kind,
       ...item.post.author ? { actor: item.post.author } : {},
-      target: { type: "post", key: item.post.key }
+      target: item.post.target
     };
     return {
       type: "post",
@@ -1829,17 +1861,27 @@
   function cleanHandle(raw) {
     return raw.trim().replace(/^\/?(?:u|user)\//i, "").replace(/^@/, "");
   }
-  function toTimelineItems(posts, origin) {
-    return posts.map((raw) => {
-      const mapped = mapPostToTimelinePost(raw, origin);
-      return { type: "post", ...mapped };
-    });
+  async function toTimelineItems(posts, origin, community, preferences) {
+    const options = preferences ?? await readOptions();
+    const items = [];
+    for (const raw of posts) {
+      const sub = asString2(asRecord2(raw.subreddit)?.name)?.toLowerCase();
+      const scoped = Boolean(community && sub === community.toLowerCase());
+      if (!scoped && sub && options.blockedCommunities.includes(sub)) continue;
+      if (options.hidePinned && raw.isStickied === true || options.hideNsfw && raw.isNsfw === true) continue;
+      const mapped = mapPostToTimelinePost(raw, origin, options, scoped);
+      if (!isBlocked(mapped.post, options)) items.push({ type: "post", ...mapped });
+    }
+    return items;
   }
   async function fetchSubredditFeed(subreddit, sort, time, cursor, context) {
     const cleanSub = subreddit.trim().replace(/^\/?r\//i, "");
     if (!cleanSub) {
       throw pluginError("NotFound", "error.notFound", "Subreddit name is missing.");
     }
+    const options = await readOptions();
+    if (!sort || sort === "hot") sort = options.communitySort;
+    if (sort === "top") time = time || options.topTime;
     const lower = cleanSub.toLowerCase();
     if (lower === "popular") {
       const res2 = await fetchSduiFeedPage(
@@ -1849,7 +1891,7 @@
         context
       );
       return {
-        items: toTimelineItems(res2.posts, context.origin),
+        items: await toTimelineItems(res2.posts, context.origin),
         ...res2.nextCursor ? { olderCursor: res2.nextCursor } : {},
         endReached: res2.endReached
       };
@@ -1858,7 +1900,7 @@
       const path = `/r/all/${sort.toLowerCase()}/${time ? `?t=${encodeURIComponent(time.toLowerCase())}` : ""}`;
       const res2 = await fetchOldRedditFeedPage(path, cursor, context);
       return {
-        items: toTimelineItems(res2.posts, context.origin),
+        items: await toTimelineItems(res2.posts, context.origin),
         ...res2.nextCursor ? { olderCursor: res2.nextCursor } : {},
         endReached: res2.endReached
       };
@@ -1874,7 +1916,7 @@
       context
     );
     return {
-      items: toTimelineItems(res.posts, context.origin),
+      items: await toTimelineItems(res.posts, context.origin, cleanSub, options),
       ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
       endReached: res.endReached
     };
@@ -1895,7 +1937,7 @@
       context
     );
     return {
-      items: toTimelineItems(res.posts, context.origin),
+      items: await toTimelineItems(res.posts, context.origin),
       ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
       endReached: res.endReached
     };
@@ -1942,24 +1984,14 @@
     }
     return [...picked.values()];
   }
-  async function fetchPostSummary(postId, context) {
-    const shortId = stripPrefix(postId, "t3_");
-    const fullname = `t3_${shortId}`;
-    const rawList = await fetchPostInfosByIds([fullname], context);
-    const raw = rawList[0];
-    const community = asRecord2(raw?.subreddit) ?? asRecord2(raw?.profile);
-    const subreddit = asString2(community?.name) ?? "";
-    const title = asString2(raw?.postTitle) ?? asString2(raw?.title) ?? "";
-    const permalinkPath = asString2(raw?.permalink) ?? (subreddit ? `/r/${subreddit}/comments/${shortId}/` : `/comments/${shortId}/`);
-    return {
-      id: shortId,
-      fullname,
-      title,
-      permalink: sanitizeHttpsUrl(permalinkPath, context.origin) ?? `${context.origin}/comments/${shortId}/`,
-      subreddit
-    };
+  function commentParent(id, origin) {
+    return { id, permalink: origin + "/comments/" + id + "/" };
+  }
+  function canonicalKey(id) {
+    return id.replace(/^(?:sub:|preview:)/, "");
   }
   async function loadPostCommentsPage(entityId, sortId, page, context) {
+    entityId = canonicalKey(entityId);
     const sortType = COMMENT_SORT_MAP[sortId.toLowerCase()] ?? "CONFIDENCE";
     const cursor = page.direction === "older" ? page.cursor : void 0;
     if (entityId.startsWith("t1_")) {
@@ -1974,8 +2006,9 @@
     }
     const shortPostId = stripPrefix(entityId, "t3_");
     const fullname = `t3_${shortPostId}`;
-    const [postInfo, data] = await Promise.all([
-      fetchPostSummary(shortPostId, context),
+    const postInfo = commentParent(shortPostId, context.origin);
+    const [options, data] = await Promise.all([
+      readOptions(),
       gql(
         OPS.PostComments,
         {
@@ -1994,7 +2027,8 @@
       context.origin,
       postInfo,
       sortId,
-      shortPostId
+      shortPostId,
+      options
     );
     const nextCursor = parsed.loadMore?.cursor;
     return {
@@ -2009,8 +2043,9 @@
     const normalizedComment = commentFullname.startsWith("t1_") ? commentFullname : `t1_${commentFullname}`;
     const sortType = COMMENT_SORT_MAP[sortId.toLowerCase()] ?? "CONFIDENCE";
     const cursor = page.direction === "older" ? page.cursor : void 0;
-    const [postInfo, data] = await Promise.all([
-      fetchPostSummary(shortPostId, context),
+    const postInfo = commentParent(shortPostId, context.origin);
+    const [options, data] = await Promise.all([
+      readOptions(),
       gql(
         OPS.PostComments,
         cursor ? {
@@ -2035,7 +2070,7 @@
     const forest = asRecord2(asRecord2(data.postInfoById)?.commentForest);
     const parsed = buildCommentForest(forest?.trees, normalizedComment);
     if (!cursor) {
-      const focusedNode = parsed.comments.find((c) => c.fullname === normalizedComment) ?? parsed.comments[0];
+      const focusedNode = parsed.comments.find((c) => c.fullname === normalizedComment);
       if (!focusedNode) {
         return { items: [], endReached: true };
       }
@@ -2044,7 +2079,8 @@
         context.origin,
         postInfo,
         sortId,
-        focusedNode.fullname
+        focusedNode.fullname,
+        options
       );
       const nextCursor2 = focusedNode.loadMore?.cursor;
       return {
@@ -2058,7 +2094,8 @@
       context.origin,
       postInfo,
       sortId,
-      normalizedComment
+      normalizedComment,
+      options
     );
     const nextCursor = parsed.loadMore?.cursor;
     return {
@@ -2106,6 +2143,17 @@
       ...postId ? { postId } : {},
       ...asString2(postObj?.title) ? { postTitle: asString2(postObj?.title) } : {}
     };
+  }
+  function catalogPosition(request) {
+    if (request.direction === "refresh") {
+      return { after: { subscribed: null, moderated: null, multi: null }, size: Math.max(1, Math.min(request.limit, 100)), skip: 0 };
+    }
+    try {
+      const page = JSON.parse(request.cursor ?? "");
+      if (Number.isSafeInteger(page.skip) && page.skip >= 0 && Number.isInteger(page.size) && page.size > 0 && page.size <= 100 && Object.keys(page.after).length === 3 && [page.after.subscribed, page.after.moderated, page.after.multi].every((value) => value === null || value === false || typeof value === "string")) return page;
+    } catch {
+    }
+    throw pluginError("Validation", "error.invalidResponse", "Invalid community list cursor.");
   }
   defineFlareSocialPlugin({
     login: {
@@ -2210,7 +2258,7 @@
           if (!username) {
             return { type: "pending" };
           }
-          if (existing.username && username.toLowerCase() !== existing.username.toLowerCase()) {
+          if (username.toLowerCase() !== context.accountId?.toLowerCase() || existing.username && username.toLowerCase() !== existing.username.toLowerCase() || existing.userId && redditor?.id && existing.userId !== redditor.id) {
             throw pluginError(
               "AuthenticationRequired",
               "error.authRequired",
@@ -2225,10 +2273,10 @@
             tokenV2,
             tokenIssuedAt
           };
-          await flare.credential.replace(serializeCredential(nextCred), {
+          const saved = await flare.credential.replace(serializeCredential(nextCred), {
             expectedRevision: snapshot.revision
           });
-          return { type: "completed" };
+          return saved ? { type: "completed" } : { type: "pending" };
         }
       },
       timeline: {
@@ -2262,7 +2310,7 @@
                 context
               );
               return {
-                items: toTimelineItems(res.posts, context.origin),
+                items: await toTimelineItems(res.posts, context.origin),
                 ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
                 endReached: res.endReached
               };
@@ -2275,7 +2323,7 @@
                 context
               );
               return {
-                items: toTimelineItems(res.posts, context.origin),
+                items: await toTimelineItems(res.posts, context.origin),
                 ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
                 endReached: res.endReached
               };
@@ -2288,7 +2336,7 @@
                 context
               );
               return {
-                items: toTimelineItems(res.posts, context.origin),
+                items: await toTimelineItems(res.posts, context.origin),
                 ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
                 endReached: res.endReached
               };
@@ -2296,7 +2344,7 @@
             case "all": {
               const res = await fetchOldRedditFeedPage("/r/all/hot/", cursor, context);
               return {
-                items: toTimelineItems(res.posts, context.origin),
+                items: await toTimelineItems(res.posts, context.origin),
                 ...res.nextCursor ? { olderCursor: res.nextCursor } : {},
                 endReached: res.endReached
               };
@@ -2314,7 +2362,7 @@
               const endCursor = asString2(pageInfo?.endCursor);
               const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
               return {
-                items: toTimelineItems(posts, context.origin),
+                items: await toTimelineItems(posts, context.origin),
                 ...hasNext && endCursor ? { olderCursor: endCursor } : {},
                 endReached: !hasNext
               };
@@ -2336,7 +2384,7 @@
               const endCursor = asString2(pageInfo?.endCursor);
               const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
               return {
-                items: toTimelineItems(rawPosts, context.origin),
+                items: await toTimelineItems(rawPosts, context.origin),
                 ...hasNext && endCursor ? { olderCursor: endCursor } : {},
                 endReached: !hasNext
               };
@@ -2351,15 +2399,13 @@
         }
       },
       tabCatalog: {
-        async page(_request, context) {
+        async page(request, context) {
+          const page = catalogPosition(request);
           const subscribed = [];
           const moderated = [];
           const multireddits = [];
-          const cursors = {
-            subscribed: null,
-            moderated: null
-          };
-          for (let iter = 0; iter < 5 && (cursors.subscribed !== false || cursors.moderated !== false); iter++) {
+          const cursors = { ...page.after };
+          if (cursors.subscribed !== false || cursors.moderated !== false) {
             const data = await gql(
               OPS.UserSubreddits,
               {
@@ -2369,7 +2415,7 @@
                 followedAfter: null,
                 fetchModerated: cursors.moderated !== false,
                 moderatedAfter: cursors.moderated || null,
-                limit: 5e3,
+                limit: page.size,
                 includeRedditHandleInfo: false,
                 includeVerificationStatus: false
               },
@@ -2404,15 +2450,15 @@
             }
           }
           try {
-            let multiAfter = null;
-            for (let iter = 0; iter < 3; iter++) {
+            const multiAfter = cursors.multi;
+            if (multiAfter !== false) {
               const data = await gql(
                 OPS.MyAuthoredMultireddits,
                 { withSubreddits: false, after: multiAfter },
                 context
               );
-              const page = asRecord2(asRecord2(data.identity)?.authoredMultireddits);
-              const edges = Array.isArray(page?.edges) ? page.edges : [];
+              const page2 = asRecord2(asRecord2(data.identity)?.authoredMultireddits);
+              const edges = Array.isArray(page2?.edges) ? page2.edges : [];
               for (const edge of edges) {
                 const node = asRecord2(asRecord2(edge)?.node);
                 const name = asString2(node?.name);
@@ -2428,11 +2474,12 @@
                   ...iconUrl ? { iconUrl } : {}
                 });
               }
-              const pageInfo = asRecord2(page?.pageInfo);
-              multiAfter = pageInfo?.hasNextPage === true ? asString2(pageInfo?.endCursor) ?? null : null;
-              if (!multiAfter) break;
+              const pageInfo = asRecord2(page2?.pageInfo);
+              cursors.multi = pageInfo?.hasNextPage === true ? asString2(pageInfo?.endCursor) ?? false : false;
             }
-          } catch {
+          } catch (error) {
+            if (!subscribed.length && !moderated.length) throw error;
+            cursors.multi = false;
           }
           const dedupeAndSort = (list) => {
             const map = /* @__PURE__ */ new Map();
@@ -2452,7 +2499,7 @@
               id: "subscribed",
               title: { key: "catalog.subscribed", fallback: "Subscribed Communities" },
               timelines: {
-                items: sortedSub.slice(0, 200).map((sub) => ({
+                items: sortedSub.map((sub) => ({
                   id: safeIdentifier("sub-", sub.name.toLowerCase()),
                   title: { value: `r/${sub.name}` },
                   icon: "Channel",
@@ -2460,8 +2507,7 @@
                   ...sub.iconUrl ? { iconUrl: sub.iconUrl } : {},
                   parameters: {
                     kind: "subreddit",
-                    subreddit: sub.name,
-                    sort: "hot"
+                    subreddit: sub.name
                   }
                 })),
                 endReached: true
@@ -2473,7 +2519,7 @@
               id: "multireddits",
               title: { key: "catalog.multireddits", fallback: "Custom Feeds" },
               timelines: {
-                items: multireddits.slice(0, 100).map((multi) => ({
+                items: multireddits.map((multi) => ({
                   id: safeIdentifier("multi-", multi.name.toLowerCase()),
                   title: { value: multi.displayName },
                   icon: "List",
@@ -2481,8 +2527,7 @@
                   ...multi.iconUrl ? { iconUrl: multi.iconUrl } : {},
                   parameters: {
                     kind: "multireddit",
-                    path: multi.path,
-                    sort: "hot"
+                    path: multi.path
                   }
                 })),
                 endReached: true
@@ -2494,7 +2539,7 @@
               id: "moderated",
               title: { key: "catalog.moderated", fallback: "Moderated Communities" },
               timelines: {
-                items: sortedMod.slice(0, 100).map((sub) => ({
+                items: sortedMod.map((sub) => ({
                   id: safeIdentifier("mod-", sub.name.toLowerCase()),
                   title: { value: `r/${sub.name}` },
                   icon: "Channel",
@@ -2502,18 +2547,32 @@
                   ...sub.iconUrl ? { iconUrl: sub.iconUrl } : {},
                   parameters: {
                     kind: "subreddit",
-                    subreddit: sub.name,
-                    sort: "hot"
+                    subreddit: sub.name
                   }
                 })),
                 endReached: true
               }
             });
           }
-          return {
-            items: sections,
-            endReached: true
-          };
+          const items = [];
+          let skip = page.skip;
+          let left = page.size;
+          let remaining = false;
+          for (const section of sections) {
+            const entries = section.timelines.items ?? [];
+            const slice = entries.slice(skip, skip + left);
+            if (slice.length) items.push({ ...section, timelines: { items: slice, endReached: true } });
+            if (skip + left < entries.length) remaining = true;
+            skip = Math.max(0, skip - entries.length);
+            left -= slice.length;
+          }
+          const more = Object.values(cursors).some((value) => typeof value === "string" && value);
+          const next = remaining ? { ...page, skip: page.skip + page.size } : more ? { after: cursors, size: page.size, skip: 0 } : void 0;
+          const olderCursor = next ? JSON.stringify(next) : void 0;
+          if (olderCursor && olderCursor === request.cursor) {
+            throw pluginError("InvalidResponse", "error.invalidResponse", "Community list stopped advancing.");
+          }
+          return { items, olderCursor, endReached: !olderCursor };
         }
       },
       timelinePage: {
@@ -2559,7 +2618,8 @@
       },
       post: {
         async detail(request, context) {
-          const rawId = request.key.id;
+          const rawId = canonicalKey(request.key.id);
+          const options = await readOptions();
           if (rawId.startsWith("t1_")) {
             const commentMap = await fetchCommentsByIds([rawId], context);
             const rawComment = commentMap.get(rawId);
@@ -2572,20 +2632,31 @@
             if (parts.postId) {
               const posts = await fetchPostsByIds([`t3_${parts.postId}`], context);
               if (posts[0]) {
-                parentPost = mapPostToTimelinePost(posts[0], context.origin);
+                parentPost = mapPostToTimelinePost(posts[0], context.origin, options);
               }
             }
             const postInfo = {
               id: parts.postId ?? "",
-              fullname: parts.postId ? `t3_${parts.postId}` : "",
-              title: "",
-              permalink: parentPost?.post.url ?? `${context.origin}/`,
-              subreddit: parts.subreddit ?? ""
+              permalink: parentPost?.post.url ?? `${context.origin}/`
             };
+            const parentId = asString2(rawComment.parentId);
             const post = mapCommentToPostV1(rawComment, context.origin, postInfo, {
-              replyToId: parts.postId || void 0
+              showUserFlair: options.showUserFlair,
+              replyToId: parentId?.startsWith("t1_") ? parentId : parts.postId
             });
-            return parentPost ? { post, presentation: { inlineParents: [parentPost] } } : { post };
+            const parents = parentPost && !isBlocked(parentPost.post, options) ? [parentPost] : [];
+            if (parentId?.startsWith("t1_") && parentId !== rawId) {
+              const parentsById = await fetchCommentsByIds([parentId], context).catch((error) => {
+                if (error?.code === "NotFound") return void 0;
+                throw error;
+              });
+              const parent = parentsById?.get(parentId);
+              if (parent) {
+                const row = mapCommentToPostV1(parent, context.origin, postInfo, { showUserFlair: options.showUserFlair });
+                if (!isBlocked(row, options)) parents.push({ post: row });
+              }
+            }
+            return parents.length ? { post, presentation: { inlineParents: parents } } : { post };
           }
           const shortId = stripPrefix(rawId, "t3_");
           const fullname = `t3_${shortId}`;
@@ -2602,13 +2673,13 @@
           if (!isRenderablePost(rawPost)) {
             throw pluginError("NotFound", "error.notFound", "Requested Reddit post was not found.");
           }
-          return mapPostToTimelinePost(rawPost, context.origin);
+          return mapPostToTimelinePost(rawPost, context.origin, options);
         },
         async context(request, context) {
           return await loadPostCommentsPage(request.key.id, "best", request.page, context);
         },
         async contextTabs(request, _context) {
-          if (request.key.id.startsWith("t1_")) {
+          if (canonicalKey(request.key.id).startsWith("t1_")) {
             return {
               tabs: [
                 {
@@ -2625,7 +2696,7 @@
                 id: "comments",
                 title: { key: "post.tab.comments", fallback: "Comments" },
                 filter: {
-                  defaultOptionId: "best",
+                  defaultOptionId: (await readOptions()).commentSort,
                   options: [
                     { id: "best", title: { key: "post.sort.best", fallback: "Best" } },
                     { id: "top", title: { key: "post.sort.top", fallback: "Top" } },
@@ -2646,7 +2717,7 @@
           }
           return await loadPostCommentsPage(
             request.key.id,
-            request.filterId || "best",
+            request.filterId || (await readOptions()).commentSort,
             request.page,
             context
           );
@@ -2658,6 +2729,20 @@
           if (!rawQuery) return { items: [], endReached: true };
           const cursor = request.page.direction === "older" ? request.page.cursor : void 0;
           const pageSize = Math.min(Math.max(request.page.limit || DEFAULT_PAGE_SIZE, 1), 50);
+          if (/^https?:\/\/(?:(?:www|old|new)\.)?reddit\.com\//i.test(rawQuery)) {
+            const parts = parsePermalinkParts(rawQuery);
+            if (parts.commentId) {
+              const id = "t1_" + parts.commentId;
+              const comment = (await fetchCommentsByIds([id], context)).get(id);
+              const options = await readOptions();
+              const item = comment && mapStandaloneCommentToItem(comment, context.origin, "", options);
+              return { items: item?.type === "post" && !isBlocked(item.post, options) ? [item] : [], endReached: true };
+            }
+            if (parts.postId) {
+              const rows = await fetchPostsByIds(["t3_" + parts.postId], context);
+              return { items: await toTimelineItems(rows, context.origin), endReached: true };
+            }
+          }
           const isSubPrefix = /^\/?r\//i.test(rawQuery);
           const subQuery = rawQuery.replace(/^\/?r\//i, "").trim();
           const postSearchPromise = gql(
@@ -2692,7 +2777,7 @@
               const parsed = parseSubredditNode(node, context.origin);
               if (!parsed) continue;
               if (!isSubPrefix && parsed.name.toLowerCase() !== subQuery.toLowerCase()) continue;
-              items.push(mapSubredditToFeedItem(parsed, context.origin));
+              items.push(mapSubredditToFeedItem(parsed, context.origin, context.locale.startsWith("zh")));
               added++;
               if (added >= 2) break;
             }
@@ -2700,7 +2785,7 @@
           const list = asRecord2(asRecord2(asRecord2(postData.search)?.general)?.posts);
           const edges = Array.isArray(list?.edges) ? list.edges : [];
           const rawPosts = edges.map((edge) => asRecord2(edge)?.node).filter(isRenderablePost);
-          items.push(...toTimelineItems(rawPosts, context.origin));
+          items.push(...await toTimelineItems(rawPosts, context.origin));
           const pageInfo = asRecord2(list?.pageInfo);
           const endCursor = asString2(pageInfo?.endCursor);
           const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
@@ -2749,9 +2834,10 @@
             fetchSduiFeedPage(OPS.PopularFeedSdui, { sort: "HOT" }, cursor, context),
             !cursor ? fetchExploreSubreddits(context, 6).catch(() => []) : Promise.resolve([])
           ]);
+          const options = await readOptions();
           const items = [
-            ...exploreSubs.map((sub) => mapSubredditToFeedItem(sub, context.origin)),
-            ...toTimelineItems(popularRes.posts, context.origin)
+            ...exploreSubs.filter((sub) => !options.blockedCommunities.includes(sub.name.toLowerCase())).map((sub) => mapSubredditToFeedItem(sub, context.origin, context.locale.startsWith("zh"))),
+            ...await toTimelineItems(popularRes.posts, context.origin, void 0, options)
           ];
           return {
             items,
@@ -2814,10 +2900,12 @@
               context
             );
             const items = [];
+            const options = await readOptions();
             for (const entry of listed) {
               const full = fullMap.get(entry.id);
               if (full) {
-                items.push(mapStandaloneCommentToItem(full, context.origin, entry.postTitle));
+                const item = mapStandaloneCommentToItem(full, context.origin, entry.postTitle, options);
+                if (item.type === "post" && !isBlocked(item.post, options)) items.push(item);
               }
             }
             const pageInfo2 = asRecord2(list?.pageInfo);
@@ -2845,7 +2933,7 @@
           const endCursor = asString2(pageInfo?.endCursor);
           const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
           return {
-            items: toTimelineItems(posts, context.origin),
+            items: await toTimelineItems(posts, context.origin),
             ...hasNext && endCursor ? { olderCursor: endCursor } : {},
             endReached: !hasNext
           };
@@ -2910,22 +2998,17 @@
             if (pid && title) titleByPostId.set(stripPrefix(pid, "t3_"), title);
           }
           const items = [];
+          const options = await readOptions();
           for (const n of list) {
             const rawComment = commentsMap.get(n.commentId);
             if (!rawComment) continue;
             const postTitle = n.postTitle ?? (n.postId ? titleByPostId.get(n.postId) : "") ?? "";
-            items.push(
-              mapNotificationItem(
-                {
-                  id: n.id,
-                  kind: n.kind,
-                  sentAt: n.sentAt,
-                  postTitle,
-                  commentRaw: rawComment
-                },
-                context.origin
-              )
+            const item = mapNotificationItem(
+              { id: n.id, kind: n.kind, sentAt: n.sentAt, postTitle, commentRaw: rawComment },
+              context.origin,
+              options
             );
+            if (item.type === "post" && !isBlocked(item.post, options)) items.push(item);
           }
           const pageInfo = asRecord2(elements?.pageInfo);
           const endCursor = asString2(pageInfo?.endCursor);
@@ -2935,26 +3018,6 @@
             ...hasNext && endCursor ? { olderCursor: endCursor } : {},
             endReached: !hasNext
           };
-        },
-        async badge(_request, context) {
-          const data = await gql(
-            OPS.GetInboxNotificationFeedV2,
-            {
-              pageSize: 50,
-              includeAnnouncement: false
-            },
-            context
-          );
-          const elements = asRecord2(asRecord2(data.notificationInboxV2)?.elements);
-          const edges = Array.isArray(elements?.edges) ? elements.edges : [];
-          const unreadComments = /* @__PURE__ */ new Set();
-          for (const edge of edges) {
-            const node = asRecord2(asRecord2(edge)?.node);
-            if (!node || node.readAt) continue;
-            const info = getNotificationCommentInfo(node);
-            if (info) unreadComments.add(info.commentId);
-          }
-          return { value: unreadComments.size };
         }
       }
     }

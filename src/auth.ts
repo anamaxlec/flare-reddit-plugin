@@ -23,7 +23,7 @@ export const NEGOTIATED_CAPABILITIES: Record<string, string[]> = {
   "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
   "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverHashtags"],
   "flare.datasource.profile/v1": ["byId", "byHandle", "timeline"],
-  "flare.datasource.notification/v1": ["page", "badge"],
+  "flare.datasource.notification/v1": ["page"],
 };
 
 export function resolveUserAgent(candidate?: string): string {

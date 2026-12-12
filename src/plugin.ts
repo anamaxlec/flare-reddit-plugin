@@ -1,3 +1,4 @@
+import { isBlocked, readOptions, ReadingOptions } from "./options";
 import {
   exchangeWebToken,
   extractProbeCookies,
@@ -76,14 +77,20 @@ function cleanHandle(raw: string): string {
   return raw.trim().replace(/^\/?(?:u|user)\//i, "").replace(/^@/, "");
 }
 
-function toTimelineItems(
-  posts: readonly Record<string, unknown>[],
-  origin: string,
-): TimelineItemV1[] {
-  return posts.map((raw) => {
-    const mapped = mapPostToTimelinePost(raw, origin);
-    return { type: "post", ...mapped };
-  });
+async function toTimelineItems(
+  posts: readonly Record<string, unknown>[], origin: string, community?: string, preferences?: ReadingOptions,
+): Promise<TimelineItemV1[]> {
+  const options = preferences ?? await readOptions();
+  const items: TimelineItemV1[] = [];
+  for (const raw of posts) {
+    const sub = asString(asRecord(raw.subreddit)?.name)?.toLowerCase();
+    const scoped = Boolean(community && sub === community.toLowerCase());
+    if (!scoped && sub && options.blockedCommunities.includes(sub)) continue;
+    if ((options.hidePinned && raw.isStickied === true) || (options.hideNsfw && raw.isNsfw === true)) continue;
+    const mapped = mapPostToTimelinePost(raw, origin, options, scoped);
+    if (!isBlocked(mapped.post, options)) items.push({ type: "post", ...mapped });
+  }
+  return items;
 }
 
 async function fetchSubredditFeed(
@@ -97,6 +104,9 @@ async function fetchSubredditFeed(
   if (!cleanSub) {
     throw pluginError("NotFound", "error.notFound", "Subreddit name is missing.");
   }
+  const options = await readOptions();
+  if (!sort || sort === "hot") sort = options.communitySort;
+  if (sort === "top") time = time || options.topTime;
   const lower = cleanSub.toLowerCase();
   if (lower === "popular") {
     const res = await fetchSduiFeedPage(
@@ -106,7 +116,7 @@ async function fetchSubredditFeed(
       context,
     );
     return {
-      items: toTimelineItems(res.posts, context.origin),
+      items: await toTimelineItems(res.posts, context.origin),
       ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
       endReached: res.endReached,
     };
@@ -115,7 +125,7 @@ async function fetchSubredditFeed(
     const path = `/r/all/${sort.toLowerCase()}/${time ? `?t=${encodeURIComponent(time.toLowerCase())}` : ""}`;
     const res = await fetchOldRedditFeedPage(path, cursor, context);
     return {
-      items: toTimelineItems(res.posts, context.origin),
+      items: await toTimelineItems(res.posts, context.origin),
       ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
       endReached: res.endReached,
     };
@@ -131,7 +141,7 @@ async function fetchSubredditFeed(
     context,
   );
   return {
-    items: toTimelineItems(res.posts, context.origin),
+    items: await toTimelineItems(res.posts, context.origin, cleanSub, options),
     ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
     endReached: res.endReached,
   };
@@ -159,7 +169,7 @@ async function fetchMultiredditFeed(
     context,
   );
   return {
-    items: toTimelineItems(res.posts, context.origin),
+    items: await toTimelineItems(res.posts, context.origin),
     ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
     endReached: res.endReached,
   };
@@ -215,27 +225,12 @@ async function fetchExploreSubreddits(
   return [...picked.values()];
 }
 
-async function fetchPostSummary(
-  postId: string,
-  context: PluginInvocationContextV1,
-): Promise<PostSummaryInfo> {
-  const shortId = stripPrefix(postId, "t3_");
-  const fullname = `t3_${shortId}`;
-  const rawList = await fetchPostInfosByIds([fullname], context);
-  const raw = rawList[0];
-  const community = asRecord(raw?.subreddit) ?? asRecord(raw?.profile);
-  const subreddit = asString(community?.name) ?? "";
-  const title = asString(raw?.postTitle) ?? asString(raw?.title) ?? "";
-  const permalinkPath =
-    asString(raw?.permalink) ??
-    (subreddit ? `/r/${subreddit}/comments/${shortId}/` : `/comments/${shortId}/`);
-  return {
-    id: shortId,
-    fullname,
-    title,
-    permalink: sanitizeHttpsUrl(permalinkPath, context.origin) ?? `${context.origin}/comments/${shortId}/`,
-    subreddit,
-  };
+function commentParent(id: string, origin: string): PostSummaryInfo {
+  return { id, permalink: origin + "/comments/" + id + "/" };
+}
+
+function canonicalKey(id: string): string {
+  return id.replace(/^(?:sub:|preview:)/, "");
 }
 
 async function loadPostCommentsPage(
@@ -244,6 +239,7 @@ async function loadPostCommentsPage(
   page: PageRequestV1,
   context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
+  entityId = canonicalKey(entityId);
   const sortType = COMMENT_SORT_MAP[sortId.toLowerCase()] ?? "CONFIDENCE";
   const cursor = page.direction === "older" ? page.cursor : undefined;
 
@@ -260,8 +256,9 @@ async function loadPostCommentsPage(
 
   const shortPostId = stripPrefix(entityId, "t3_");
   const fullname = `t3_${shortPostId}`;
-  const [postInfo, data] = await Promise.all([
-    fetchPostSummary(shortPostId, context),
+  const postInfo = commentParent(shortPostId, context.origin);
+  const [options, data] = await Promise.all([
+    readOptions(),
     gql(
       OPS.PostComments,
       {
@@ -282,6 +279,7 @@ async function loadPostCommentsPage(
     postInfo,
     sortId,
     shortPostId,
+    options,
   );
   const nextCursor = parsed.loadMore?.cursor;
   return {
@@ -306,8 +304,9 @@ async function loadCommentRepliesPage(
   const sortType = COMMENT_SORT_MAP[sortId.toLowerCase()] ?? "CONFIDENCE";
   const cursor = page.direction === "older" ? page.cursor : undefined;
 
-  const [postInfo, data] = await Promise.all([
-    fetchPostSummary(shortPostId, context),
+  const postInfo = commentParent(shortPostId, context.origin);
+  const [options, data] = await Promise.all([
+    readOptions(),
     gql(
       OPS.PostComments,
       cursor
@@ -337,7 +336,7 @@ async function loadCommentRepliesPage(
 
   // On initial focused load, root.comments[0] is the focused comment itself; return its children.
   if (!cursor) {
-    const focusedNode = parsed.comments.find((c) => c.fullname === normalizedComment) ?? parsed.comments[0];
+    const focusedNode = parsed.comments.find((c) => c.fullname === normalizedComment);
     if (!focusedNode) {
       return { items: [], endReached: true };
     }
@@ -347,6 +346,7 @@ async function loadCommentRepliesPage(
       postInfo,
       sortId,
       focusedNode.fullname,
+      options,
     );
     const nextCursor = focusedNode.loadMore?.cursor;
     return {
@@ -362,6 +362,7 @@ async function loadCommentRepliesPage(
     postInfo,
     sortId,
     normalizedComment,
+    options,
   );
   const nextCursor = parsed.loadMore?.cursor;
   return {
@@ -424,6 +425,28 @@ function getNotificationCommentInfo(node: Record<string, unknown>): {
     ...(postId ? { postId } : {}),
     ...(asString(postObj?.title) ? { postTitle: asString(postObj?.title) } : {}),
   };
+}
+
+type CatalogPosition = {
+  after: Record<"subscribed" | "moderated" | "multi", string | null | false>;
+  size: number;
+  skip: number;
+};
+
+function catalogPosition(request: PageRequestV1): CatalogPosition {
+  if (request.direction === "refresh") {
+    return { after: { subscribed: null, moderated: null, multi: null }, size: Math.max(1, Math.min(request.limit, 100)), skip: 0 };
+  }
+  try {
+    const page = JSON.parse(request.cursor ?? "") as CatalogPosition;
+    if (Number.isSafeInteger(page.skip) && page.skip >= 0 && Number.isInteger(page.size) &&
+        page.size > 0 && page.size <= 100 && Object.keys(page.after).length === 3 &&
+        [page.after.subscribed, page.after.moderated, page.after.multi]
+          .every(value => value === null || value === false || typeof value === "string")) return page;
+  } catch {
+    // Reject malformed persisted paging keys.
+  }
+  throw pluginError("Validation", "error.invalidResponse", "Invalid community list cursor.");
 }
 
 defineFlareSocialPlugin({
@@ -540,7 +563,9 @@ defineFlareSocialPlugin({
         if (!username) {
           return { type: "pending" };
         }
-        if (existing.username && username.toLowerCase() !== existing.username.toLowerCase()) {
+        if (username.toLowerCase() !== context.accountId?.toLowerCase() ||
+            (existing.username && username.toLowerCase() !== existing.username.toLowerCase()) ||
+            (existing.userId && redditor?.id && existing.userId !== redditor.id)) {
           throw pluginError(
             "AuthenticationRequired",
             "error.authRequired",
@@ -556,10 +581,10 @@ defineFlareSocialPlugin({
           tokenV2,
           tokenIssuedAt,
         };
-        await flare.credential.replace(serializeCredential(nextCred), {
+        const saved = await flare.credential.replace(serializeCredential(nextCred), {
           expectedRevision: snapshot.revision,
         });
-        return { type: "completed" };
+        return saved ? { type: "completed" } : { type: "pending" };
       },
     },
 
@@ -596,7 +621,7 @@ defineFlareSocialPlugin({
               context,
             );
             return {
-              items: toTimelineItems(res.posts, context.origin),
+              items: await toTimelineItems(res.posts, context.origin),
               ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
               endReached: res.endReached,
             };
@@ -609,7 +634,7 @@ defineFlareSocialPlugin({
               context,
             );
             return {
-              items: toTimelineItems(res.posts, context.origin),
+              items: await toTimelineItems(res.posts, context.origin),
               ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
               endReached: res.endReached,
             };
@@ -622,7 +647,7 @@ defineFlareSocialPlugin({
               context,
             );
             return {
-              items: toTimelineItems(res.posts, context.origin),
+              items: await toTimelineItems(res.posts, context.origin),
               ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
               endReached: res.endReached,
             };
@@ -630,7 +655,7 @@ defineFlareSocialPlugin({
           case "all": {
             const res = await fetchOldRedditFeedPage("/r/all/hot/", cursor, context);
             return {
-              items: toTimelineItems(res.posts, context.origin),
+              items: await toTimelineItems(res.posts, context.origin),
               ...(res.nextCursor ? { olderCursor: res.nextCursor } : {}),
               endReached: res.endReached,
             };
@@ -648,7 +673,7 @@ defineFlareSocialPlugin({
             const endCursor = asString(pageInfo?.endCursor);
             const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
             return {
-              items: toTimelineItems(posts, context.origin),
+              items: await toTimelineItems(posts, context.origin),
               ...(hasNext && endCursor ? { olderCursor: endCursor } : {}),
               endReached: !hasNext,
             };
@@ -672,7 +697,7 @@ defineFlareSocialPlugin({
             const endCursor = asString(pageInfo?.endCursor);
             const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
             return {
-              items: toTimelineItems(rawPosts, context.origin),
+              items: await toTimelineItems(rawPosts, context.origin),
               ...(hasNext && endCursor ? { olderCursor: endCursor } : {}),
               endReached: !hasNext,
             };
@@ -688,17 +713,14 @@ defineFlareSocialPlugin({
     },
 
     tabCatalog: {
-      async page(_request, context) {
+      async page(request, context) {
+        const page = catalogPosition(request);
         const subscribed: SubredditSummary[] = [];
         const moderated: SubredditSummary[] = [];
         const multireddits: MultiredditSummary[] = [];
 
-        const cursors: { subscribed: string | null | false; moderated: string | null | false } = {
-          subscribed: null,
-          moderated: null,
-        };
-
-        for (let iter = 0; iter < 5 && (cursors.subscribed !== false || cursors.moderated !== false); iter++) {
+        const cursors = { ...page.after };
+        if (cursors.subscribed !== false || cursors.moderated !== false) {
           const data = await gql(
             OPS.UserSubreddits,
             {
@@ -708,7 +730,7 @@ defineFlareSocialPlugin({
               followedAfter: null,
               fetchModerated: cursors.moderated !== false,
               moderatedAfter: cursors.moderated || null,
-              limit: 5000,
+              limit: page.size,
               includeRedditHandleInfo: false,
               includeVerificationStatus: false,
             },
@@ -753,8 +775,8 @@ defineFlareSocialPlugin({
 
         // Load custom feeds (best-effort; do not fail catalog if unavailable)
         try {
-          let multiAfter: string | null = null;
-          for (let iter = 0; iter < 3; iter++) {
+          const multiAfter = cursors.multi;
+          if (multiAfter !== false) {
             const data = await gql(
               OPS.MyAuthoredMultireddits,
               { withSubreddits: false, after: multiAfter },
@@ -778,12 +800,12 @@ defineFlareSocialPlugin({
               });
             }
             const pageInfo = asRecord(page?.pageInfo);
-            multiAfter =
-              pageInfo?.hasNextPage === true ? (asString(pageInfo?.endCursor) ?? null) : null;
-            if (!multiAfter) break;
+            cursors.multi =
+              pageInfo?.hasNextPage === true ? (asString(pageInfo?.endCursor) ?? false) : false;
           }
-        } catch {
-          // Ignore optional multireddit failure
+        } catch (error) {
+          if (!subscribed.length && !moderated.length) throw error;
+          cursors.multi = false;
         }
 
         const dedupeAndSort = (list: SubredditSummary[]): SubredditSummary[] => {
@@ -806,7 +828,7 @@ defineFlareSocialPlugin({
             id: "subscribed",
             title: { key: "catalog.subscribed", fallback: "Subscribed Communities" },
             timelines: {
-              items: sortedSub.slice(0, 200).map((sub) => ({
+              items: sortedSub.map((sub) => ({
                 id: safeIdentifier("sub-", sub.name.toLowerCase()),
                 title: { value: `r/${sub.name}` },
                 icon: "Channel",
@@ -815,7 +837,6 @@ defineFlareSocialPlugin({
                 parameters: {
                   kind: "subreddit",
                   subreddit: sub.name,
-                  sort: "hot",
                 },
               })),
               endReached: true,
@@ -828,7 +849,7 @@ defineFlareSocialPlugin({
             id: "multireddits",
             title: { key: "catalog.multireddits", fallback: "Custom Feeds" },
             timelines: {
-              items: multireddits.slice(0, 100).map((multi) => ({
+              items: multireddits.map((multi) => ({
                 id: safeIdentifier("multi-", multi.name.toLowerCase()),
                 title: { value: multi.displayName },
                 icon: "List",
@@ -837,7 +858,6 @@ defineFlareSocialPlugin({
                 parameters: {
                   kind: "multireddit",
                   path: multi.path,
-                  sort: "hot",
                 },
               })),
               endReached: true,
@@ -850,7 +870,7 @@ defineFlareSocialPlugin({
             id: "moderated",
             title: { key: "catalog.moderated", fallback: "Moderated Communities" },
             timelines: {
-              items: sortedMod.slice(0, 100).map((sub) => ({
+              items: sortedMod.map((sub) => ({
                 id: safeIdentifier("mod-", sub.name.toLowerCase()),
                 title: { value: `r/${sub.name}` },
                 icon: "Channel",
@@ -859,7 +879,6 @@ defineFlareSocialPlugin({
                 parameters: {
                   kind: "subreddit",
                   subreddit: sub.name,
-                  sort: "hot",
                 },
               })),
               endReached: true,
@@ -867,10 +886,26 @@ defineFlareSocialPlugin({
           });
         }
 
-        return {
-          items: sections,
-          endReached: true,
-        };
+        const items: TimelineSectionV1[] = [];
+        let skip = page.skip;
+        let left = page.size;
+        let remaining = false;
+        for (const section of sections) {
+          const entries = section.timelines.items ?? [];
+          const slice = entries.slice(skip, skip + left);
+          if (slice.length) items.push({ ...section, timelines: { items: slice, endReached: true } });
+          if (skip + left < entries.length) remaining = true;
+          skip = Math.max(0, skip - entries.length);
+          left -= slice.length;
+        }
+        const more = Object.values(cursors).some(value => typeof value === "string" && value);
+        const next = remaining ? { ...page, skip: page.skip + page.size } :
+          more ? { after: cursors, size: page.size, skip: 0 } : undefined;
+        const olderCursor = next ? JSON.stringify(next) : undefined;
+        if (olderCursor && olderCursor === request.cursor) {
+          throw pluginError("InvalidResponse", "error.invalidResponse", "Community list stopped advancing.");
+        }
+        return { items, olderCursor, endReached: !olderCursor };
       },
     },
 
@@ -919,7 +954,8 @@ defineFlareSocialPlugin({
 
     post: {
       async detail(request, context) {
-        const rawId = request.key.id;
+        const rawId = canonicalKey(request.key.id);
+        const options = await readOptions();
         if (rawId.startsWith("t1_")) {
           const commentMap = await fetchCommentsByIds([rawId], context);
           const rawComment = commentMap.get(rawId);
@@ -932,22 +968,31 @@ defineFlareSocialPlugin({
           if (parts.postId) {
             const posts = await fetchPostsByIds([`t3_${parts.postId}`], context);
             if (posts[0]) {
-              parentPost = mapPostToTimelinePost(posts[0], context.origin);
+              parentPost = mapPostToTimelinePost(posts[0], context.origin, options);
             }
           }
           const postInfo: PostSummaryInfo = {
             id: parts.postId ?? "",
-            fullname: parts.postId ? `t3_${parts.postId}` : "",
-            title: "",
             permalink: parentPost?.post.url ?? `${context.origin}/`,
-            subreddit: parts.subreddit ?? "",
           };
+          const parentId = asString(rawComment.parentId);
           const post = mapCommentToPostV1(rawComment, context.origin, postInfo, {
-            replyToId: parts.postId || undefined,
+            showUserFlair: options.showUserFlair,
+            replyToId: parentId?.startsWith("t1_") ? parentId : parts.postId,
           });
-          return parentPost
-            ? { post, presentation: { inlineParents: [parentPost] } }
-            : { post };
+          const parents: TimelinePostV1[] = parentPost && !isBlocked(parentPost.post, options) ? [parentPost] : [];
+          if (parentId?.startsWith("t1_") && parentId !== rawId) {
+            const parentsById = await fetchCommentsByIds([parentId], context).catch(error => {
+              if (error?.code === "NotFound") return undefined;
+              throw error;
+            });
+            const parent = parentsById?.get(parentId);
+            if (parent) {
+              const row = mapCommentToPostV1(parent, context.origin, postInfo, { showUserFlair: options.showUserFlair });
+              if (!isBlocked(row, options)) parents.push({ post: row });
+            }
+          }
+          return parents.length ? { post, presentation: { inlineParents: parents } } : { post };
         }
 
         const shortId = stripPrefix(rawId, "t3_");
@@ -965,7 +1010,7 @@ defineFlareSocialPlugin({
         if (!isRenderablePost(rawPost)) {
           throw pluginError("NotFound", "error.notFound", "Requested Reddit post was not found.");
         }
-        return mapPostToTimelinePost(rawPost, context.origin);
+        return mapPostToTimelinePost(rawPost, context.origin, options);
       },
 
       async context(request, context) {
@@ -973,7 +1018,7 @@ defineFlareSocialPlugin({
       },
 
       async contextTabs(request, _context) {
-        if (request.key.id.startsWith("t1_")) {
+        if (canonicalKey(request.key.id).startsWith("t1_")) {
           return {
             tabs: [
               {
@@ -990,7 +1035,7 @@ defineFlareSocialPlugin({
               id: "comments",
               title: { key: "post.tab.comments", fallback: "Comments" },
               filter: {
-                defaultOptionId: "best",
+                defaultOptionId: (await readOptions()).commentSort,
                 options: [
                   { id: "best", title: { key: "post.sort.best", fallback: "Best" } },
                   { id: "top", title: { key: "post.sort.top", fallback: "Top" } },
@@ -1012,7 +1057,7 @@ defineFlareSocialPlugin({
         }
         return await loadPostCommentsPage(
           request.key.id,
-          request.filterId || "best",
+          request.filterId || (await readOptions()).commentSort,
           request.page,
           context,
         );
@@ -1027,6 +1072,20 @@ defineFlareSocialPlugin({
         const cursor = request.page.direction === "older" ? request.page.cursor : undefined;
         const pageSize = Math.min(Math.max(request.page.limit || DEFAULT_PAGE_SIZE, 1), 50);
 
+        if (/^https?:\/\/(?:(?:www|old|new)\.)?reddit\.com\//i.test(rawQuery)) {
+          const parts = parsePermalinkParts(rawQuery);
+          if (parts.commentId) {
+            const id = "t1_" + parts.commentId;
+            const comment = (await fetchCommentsByIds([id], context)).get(id);
+            const options = await readOptions();
+            const item = comment && mapStandaloneCommentToItem(comment, context.origin, "", options);
+            return { items: item?.type === "post" && !isBlocked(item.post, options) ? [item] : [], endReached: true };
+          }
+          if (parts.postId) {
+            const rows = await fetchPostsByIds(["t3_" + parts.postId], context);
+            return { items: await toTimelineItems(rows, context.origin), endReached: true };
+          }
+        }
         const isSubPrefix = /^\/?r\//i.test(rawQuery);
         const subQuery = rawQuery.replace(/^\/?r\//i, "").trim();
 
@@ -1068,7 +1127,7 @@ defineFlareSocialPlugin({
             const parsed = parseSubredditNode(node, context.origin);
             if (!parsed) continue;
             if (!isSubPrefix && parsed.name.toLowerCase() !== subQuery.toLowerCase()) continue;
-            items.push(mapSubredditToFeedItem(parsed, context.origin));
+            items.push(mapSubredditToFeedItem(parsed, context.origin, context.locale.startsWith("zh")));
             added++;
             if (added >= 2) break;
           }
@@ -1077,7 +1136,7 @@ defineFlareSocialPlugin({
         const list = asRecord(asRecord(asRecord(postData.search)?.general)?.posts);
         const edges = Array.isArray(list?.edges) ? list.edges : [];
         const rawPosts = edges.map((edge) => asRecord(edge)?.node).filter(isRenderablePost);
-        items.push(...toTimelineItems(rawPosts, context.origin));
+        items.push(...await toTimelineItems(rawPosts, context.origin));
 
         const pageInfo = asRecord(list?.pageInfo);
         const endCursor = asString(pageInfo?.endCursor);
@@ -1134,9 +1193,11 @@ defineFlareSocialPlugin({
           !cursor ? fetchExploreSubreddits(context, 6).catch(() => []) : Promise.resolve([]),
         ]);
 
+        const options = await readOptions();
         const items: TimelineItemV1[] = [
-          ...exploreSubs.map((sub) => mapSubredditToFeedItem(sub, context.origin)),
-          ...toTimelineItems(popularRes.posts, context.origin),
+          ...exploreSubs.filter(sub => !options.blockedCommunities.includes(sub.name.toLowerCase()))
+            .map(sub => mapSubredditToFeedItem(sub, context.origin, context.locale.startsWith("zh"))),
+          ...await toTimelineItems(popularRes.posts, context.origin, undefined, options),
         ];
 
         return {
@@ -1205,10 +1266,12 @@ defineFlareSocialPlugin({
             context,
           );
           const items: TimelineItemV1[] = [];
+          const options = await readOptions();
           for (const entry of listed) {
             const full = fullMap.get(entry.id);
             if (full) {
-              items.push(mapStandaloneCommentToItem(full, context.origin, entry.postTitle));
+              const item = mapStandaloneCommentToItem(full, context.origin, entry.postTitle, options);
+              if (item.type === "post" && !isBlocked(item.post, options)) items.push(item);
             }
           }
           const pageInfo = asRecord(list?.pageInfo);
@@ -1238,7 +1301,7 @@ defineFlareSocialPlugin({
         const hasNext = pageInfo?.hasNextPage === true && !!endCursor;
 
         return {
-          items: toTimelineItems(posts, context.origin),
+          items: await toTimelineItems(posts, context.origin),
           ...(hasNext && endCursor ? { olderCursor: endCursor } : {}),
           endReached: !hasNext,
         };
@@ -1324,22 +1387,17 @@ defineFlareSocialPlugin({
         }
 
         const items: TimelineItemV1[] = [];
+        const options = await readOptions();
         for (const n of list) {
           const rawComment = commentsMap.get(n.commentId);
           if (!rawComment) continue;
           const postTitle = n.postTitle ?? (n.postId ? titleByPostId.get(n.postId) : "") ?? "";
-          items.push(
-            mapNotificationItem(
-              {
-                id: n.id,
-                kind: n.kind,
-                sentAt: n.sentAt,
-                postTitle,
-                commentRaw: rawComment,
-              },
-              context.origin,
-            ),
+          const item = mapNotificationItem(
+            { id: n.id, kind: n.kind, sentAt: n.sentAt, postTitle, commentRaw: rawComment },
+            context.origin,
+            options,
           );
+          if (item.type === "post" && !isBlocked(item.post, options)) items.push(item);
         }
 
         const pageInfo = asRecord(elements?.pageInfo);
@@ -1353,26 +1411,6 @@ defineFlareSocialPlugin({
         };
       },
 
-      async badge(_request, context) {
-        const data = await gql(
-          OPS.GetInboxNotificationFeedV2,
-          {
-            pageSize: 50,
-            includeAnnouncement: false,
-          },
-          context,
-        );
-        const elements = asRecord(asRecord(data.notificationInboxV2)?.elements);
-        const edges = Array.isArray(elements?.edges) ? elements.edges : [];
-        const unreadComments = new Set<string>();
-        for (const edge of edges) {
-          const node = asRecord(asRecord(edge)?.node);
-          if (!node || node.readAt) continue;
-          const info = getNotificationCommentInfo(node);
-          if (info) unreadComments.add(info.commentId);
-        }
-        return { value: unreadComments.size };
-      },
     },
   },
 });

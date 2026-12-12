@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.reddit",
-  "version": "0.1.1",
+  "version": "0.2.0-beta.2",
   "defaultLocale": "zh-Hans",
   "name": { "key": "plugin.name", "fallback": "Reddit" },
   "description": { "key": "plugin.description", "fallback": "Read Reddit feeds, subreddits, comments, search, profiles, and inbox in Flare" },
@@ -14,6 +14,7 @@
       "https://old.reddit.com"
     ]
   },
+  "settings": { "entry": "settings/index.html", "bridgeVersion": 1 },
   "platform": {
     "id": "reddit",
     "name": { "key": "platform.name", "fallback": "Reddit" },
@@ -84,7 +85,7 @@
       "flare.datasource.tab-catalog/v1": {
         "operations": {
           "page": {
-            "directions": ["refresh"]
+            "directions": ["refresh", "older"]
           }
         }
       },
@@ -136,8 +137,7 @@
         "operations": {
           "page": {
             "directions": ["refresh", "older"]
-          },
-          "badge": {}
+          }
         },
         "notificationFilters": ["all", "comment", "mention"]
       }

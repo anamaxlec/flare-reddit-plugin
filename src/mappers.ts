@@ -1,3 +1,4 @@
+import { isBlocked, ReadingOptions } from "./options";
 import { contentToHtml, RedditContentPayload } from "./richtext";
 import { CommentTreeNode, PostSummaryInfo, SubredditSummary } from "./types";
 import {
@@ -348,19 +349,21 @@ function formatAuthorFlairText(authorFlair: unknown): string | undefined {
   return asString(flair.text);
 }
 
-function buildPostSubtitle(subreddit: string, postFlairText?: string, badges?: string[]): string | undefined {
+function buildPostSubtitle(subreddit: string, postFlairText?: string, badges?: string[]): string {
   const parts: string[] = [];
   if (subreddit) {
     parts.push(subreddit.startsWith("u_") ? `u/${subreddit.slice(2)}` : `r/${subreddit}`);
   }
   if (postFlairText) parts.push(postFlairText);
   if (badges?.length) parts.push(...badges);
-  return parts.length ? parts.join(" · ") : undefined;
+  return parts.join(" · ");
 }
 
 export function mapPostToTimelinePost(
   rawPost: Record<string, unknown>,
   origin: string,
+  options: ReadingOptions,
+  scoped = false,
   depth = 0,
 ): TimelinePostV1 {
   const host = hostFromOrigin(origin);
@@ -411,7 +414,7 @@ export function mapPostToTimelinePost(
   const badges: string[] = [];
   if (rawPost.isStickied === true) badges.push("Pinned");
   if (rawPost.isLocked === true) badges.push("Locked");
-  const authorSubtitle = buildPostSubtitle(subreddit, postFlairText, badges);
+  const authorSubtitle = buildPostSubtitle(scoped ? "" : subreddit, options.showPostFlair ? postFlairText : undefined, badges);
 
   const isNsfw = rawPost.isNsfw === true;
   const isSpoiler = rawPost.isSpoiler === true;
@@ -425,7 +428,8 @@ export function mapPostToTimelinePost(
   const poll = isDeleted ? undefined : extractPoll(rawPost, shortId);
 
   const post: PostV1 = {
-    key: { id: shortId, host },
+    key: { id: scoped ? "sub:" + shortId : shortId, host },
+    ...(scoped ? { target: { type: "post" as const, key: { id: shortId, host } } } : {}),
     ...(author ? { author } : {}),
     createdAt: normalizeIsoTime(rawPost.createdAt),
     content: { format: "html", value: contentValue },
@@ -440,15 +444,8 @@ export function mapPostToTimelinePost(
     actions: [
       { action: "Reply", enabled: false, count: repliesCount },
     ],
-    ...(subreddit
-      ? {
-          sourceChannel: {
-            id: subreddit,
-            name: subreddit.startsWith("u_") ? `u/${subreddit.slice(2)}` : `r/${subreddit}`,
-          },
-        }
-      : {}),
-    ...(authorSubtitle ? { authorSubtitle } : {}),
+    // An omitted subtitle makes Flare repeat the federated handle.
+    authorSubtitle,
   };
 
   let presentation: PostPresentationV1 | undefined;
@@ -456,8 +453,10 @@ export function mapPostToTimelinePost(
     const crossRoot = asRecord(rawPost.crosspostRoot);
     const crossPost = asRecord(crossRoot?.post);
     if (crossPost && asString(crossPost.id) !== fullname) {
-      const quoted = mapPostToTimelinePost(crossPost, origin, depth + 1);
-      presentation = { quotes: [quoted.post] };
+      const quoted = mapPostToTimelinePost(crossPost, origin, options, false, depth + 1);
+      const source = asString(asRecord(crossPost.subreddit)?.name)?.toLowerCase();
+      if (!isBlocked(quoted.post, options) && !(source && options.blockedCommunities.includes(source)) &&
+          !(options.hideNsfw && crossPost.isNsfw === true)) presentation = { quotes: [quoted.post] };
     }
   }
 
@@ -559,7 +558,7 @@ export function mapCommentToPostV1(
   raw: Record<string, unknown>,
   origin: string,
   postInfo: PostSummaryInfo,
-  options: { deleted?: boolean; fullname?: string; replyToId?: string; totalRepliesCount?: number } = {},
+  options: { showUserFlair?: boolean; deleted?: boolean; fullname?: string; replyToId?: string; directRepliesCount?: number } = {},
 ): PostV1 {
   const host = hostFromOrigin(origin);
   const deleted =
@@ -580,11 +579,11 @@ export function mapCommentToPostV1(
   if (raw.distinguishedAs === "MODERATOR") badges.push("MOD");
   if (raw.isStickied === true) badges.push("Pinned");
   const flair = deleted ? undefined : formatAuthorFlairText(raw.authorFlair);
-  if (flair) badges.push(flair);
+  if (flair && options.showUserFlair !== false) badges.push(flair);
 
   const permalink = sanitizeHttpsUrl(raw.permalink, origin) ?? postInfo.permalink;
   const score = raw.isScoreHidden === true ? 0 : nonNegativeInt(raw.score);
-  const repliesCount = nonNegativeInt(options.totalRepliesCount ?? 0);
+  const repliesCount = options.directRepliesCount;
 
   return {
     key: { id: fullname, host },
@@ -596,17 +595,7 @@ export function mapCommentToPostV1(
     favouritesCount: score,
     repliesCount,
     actions: [{ action: "Reply", enabled: false, count: repliesCount }],
-    ...(badges.length ? { authorSubtitle: badges.join(" · ") } : {}),
-    ...(postInfo.subreddit
-      ? {
-          sourceChannel: {
-            id: postInfo.subreddit,
-            name: postInfo.subreddit.startsWith("u_")
-              ? `u/${postInfo.subreddit.slice(2)}`
-              : `r/${postInfo.subreddit}`,
-          },
-        }
-      : {}),
+    authorSubtitle: badges.join(" · "),
   };
 }
 
@@ -616,25 +605,37 @@ export function mapCommentTreeToTimelineItems(
   postInfo: PostSummaryInfo,
   sortId: string,
   parentReplyToId: string,
+  options: ReadingOptions,
 ): TimelineItemV1[] {
-  return nodes.map((node) => {
+  return nodes.flatMap((node): TimelineItemV1[] => {
     const totalReplies = countDescendantReplies(node);
     const post = mapCommentToPostV1(node.raw, origin, postInfo, {
+      showUserFlair: options.showUserFlair,
       deleted: node.deleted,
       fullname: node.fullname,
       replyToId: parentReplyToId,
-      totalRepliesCount: totalReplies,
+      directRepliesCount: node.loadMore ? undefined : node.replies.length,
     });
 
+    if (isBlocked(post, options)) {
+      if (!totalReplies) return [];
+      post.author = undefined;
+      post.authorSubtitle = undefined;
+      post.content = { format: "plain", value: "[blocked]" };
+    }
     if (node.replies.length || node.loadMore) {
-      const previewItems = node.replies.slice(0, 6).map((child) =>
-        mapCommentToPostV1(child.raw, origin, postInfo, {
+      const previewItems: PostV1[] = [];
+      for (const child of node.replies) {
+        if (!options.showPreviews || previewItems.length === 2) break;
+        const preview = mapCommentToPostV1(child.raw, origin, postInfo, {
+          showUserFlair: options.showUserFlair,
           deleted: child.deleted,
           fullname: child.fullname,
           replyToId: node.fullname,
-          totalRepliesCount: countDescendantReplies(child),
-        }),
-      );
+          directRepliesCount: child.loadMore ? undefined : child.replies.length,
+        });
+        if (!isBlocked(preview, options)) previewItems.push(preview);
+      }
       const hasDeepOrMore =
         !!node.loadMore ||
         node.replies.length > previewItems.length ||
@@ -658,21 +659,18 @@ export function mapCommentTreeToTimelineItems(
             }
           : {}),
       };
-      return {
-        type: "post",
-        post,
-        presentation: { replyPreview },
-      };
+      return [{ type: "post", post, presentation: { replyPreview } }];
     }
 
-    return { type: "post", post };
+    return [{ type: "post", post }];
   });
 }
 
 export function mapStandaloneCommentToItem(
   raw: Record<string, unknown>,
   origin: string,
-  postTitle = "",
+  postTitle: string,
+  options: ReadingOptions,
 ): TimelineItemV1 {
   const permalink = asString(raw.permalink) ?? "";
   const parts = parsePermalinkParts(permalink);
@@ -683,15 +681,15 @@ export function mapStandaloneCommentToItem(
   ) ?? `${origin}/`;
   const postInfo: PostSummaryInfo = {
     id: postId,
-    fullname: postId ? `t3_${postId}` : "",
-    title: postTitle,
     permalink: postPermalink,
-    subreddit: parts.subreddit ?? "",
   };
   const post = mapCommentToPostV1(raw, origin, postInfo, {
+    showUserFlair: options.showUserFlair,
     replyToId: postId || undefined,
   });
 
+  post.target = { type: "post", key: post.key };
+  post.key = { ...post.key, id: "preview:" + post.key.id };
   if (postTitle) {
     const header = `<p><em>${escapeHtml(postTitle)}</em></p>`;
     post.content = {
@@ -712,10 +710,11 @@ function formatCount(count: number): string {
 export function mapSubredditToFeedItem(
   sub: SubredditSummary,
   origin: string,
+  chinese: boolean,
 ): TimelineItemV1 {
   const descParts: string[] = [];
   if (sub.subscribers && sub.subscribers > 0) {
-    descParts.push(`${formatCount(sub.subscribers)} members`);
+    descParts.push(`${formatCount(sub.subscribers)}${chinese ? " 位成员" : " members"}`);
   }
   if (sub.description) {
     descParts.push(sub.description);
@@ -724,9 +723,9 @@ export function mapSubredditToFeedItem(
     type: "feed",
     feed: {
       url: sanitizeHttpsUrl(sub.url, origin) ?? `${origin}/r/${encodeURIComponent(sub.name)}/`,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(0).toISOString(),
       source: {
-        name: `r/${sub.name}`,
+        name: chinese ? "Reddit 社区" : "Reddit community",
         ...(sub.iconUrl ? { iconUrl: sub.iconUrl } : {}),
       },
       title: `r/${sub.name}`,
@@ -739,7 +738,6 @@ export function mapSubredditToFeedItem(
         title: { value: `r/${sub.name}` },
         parameters: {
           subreddit: sub.name,
-          sort: "hot",
         },
       },
     },
@@ -774,9 +772,10 @@ export function mapNotificationItem(
     commentRaw: Record<string, unknown>;
   },
   origin: string,
+  options: ReadingOptions,
 ): TimelineItemV1 {
   const host = hostFromOrigin(origin);
-  const item = mapStandaloneCommentToItem(notification.commentRaw, origin, notification.postTitle);
+  const item = mapStandaloneCommentToItem(notification.commentRaw, origin, notification.postTitle, options);
   if (item.type !== "post") return item;
   const createdAt = normalizeIsoTime(notification.sentAt, item.post.createdAt);
   const message: MessageV1 = {
@@ -784,7 +783,7 @@ export function mapNotificationItem(
     createdAt,
     kind: notification.kind,
     ...(item.post.author ? { actor: item.post.author } : {}),
-    target: { type: "post", key: item.post.key },
+    target: item.post.target,
   };
   return {
     type: "post",
